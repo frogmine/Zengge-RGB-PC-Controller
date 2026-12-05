@@ -25,6 +25,6 @@ Tested during real-time **Screen Sync (Ambilight)** at 1080p 60Hz:
 | **Global Power Hotkey (`=`)** | ✅ | ❌ | ❌ | ⚠️ *(Limited)* | ✅ |
 | **Built-in Dynamic Effects** *(Rainbow, Police, Candle)* | ✅ | ⚠️ *(Basic)* | ✅ | ⚠️ *(Basic)* | ✅ |
 | **Auto-Reconnect on Sleep / Disconnect** | ✅ | ✅ | ⚠️ *(Depends on bridge)* | ⚠️ | ✅ |
-| **1-Click Windows Autostart** | ✅🛠️ *(Built-in)* | ❌ *(Requires Server/VM)* | ⚠️ *(Service)* | ✅ | ✅ |
+| **1-Click Windows Autostart** | ⏳🛠️ *(In Progress)* | ❌ *(Requires Server/VM)* | ⚠️ *(Service)* | ✅ | ✅ |
 | **Zero External Servers / Docker** | ✅ | ❌ | ❌ | ✅ | ✅ |
 | **100% Free & Open Source** | ✅ *(MIT)* | ✅ | ✅ | ✅ | ❌ *(Freemium / Paid)* |
