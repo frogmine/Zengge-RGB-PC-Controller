@@ -28,3 +28,27 @@ Tested during real-time **Screen Sync (Ambilight)** at 1080p 60Hz:
 | **1-Click Windows Autostart** | ⏳🛠️ *(In Progress)* | ❌ *(Requires Server/VM)* | ⚠️ *(Service)* | ✅ | ✅ |
 | **Zero External Servers / Docker** | ✅ | ❌ | ❌ | ✅ | ✅ |
 | **100% Free & Open Source** | ✅ *(MIT)* | ✅ | ✅ | ✅ | ❌ *(Freemium / Paid)* |
+
+## 🚀 Quick Start / Installation
+
+### 📋 Requirements
+* **OS:** Windows 10 / 11
+* **Hardware:** Built-in **Bluetooth** or a USB Bluetooth adapter
+* **Software:** [Python 3.10+](https://python.org) *(⚠️ Make sure to check **"Add Python to PATH"** during installation)*
+
+### 🛠️ Setup & Run
+1. **Download Python** from the official website and install it.
+2. **Download or clone this repository:**
+   ```bash
+   git clone https://github.com
+   cd Zengge-RGB-PC-Controller
+   ```
+3. **Install required libraries:**
+   ```bash
+   pip install bleak pystray pillow keyboard windows-capture numpy
+   ```
+4. **Turn on Bluetooth** on your PC and run the script:
+   ```bash
+   python zengge_rgb.py
+   ```
+
