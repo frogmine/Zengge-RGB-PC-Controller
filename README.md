@@ -29,9 +29,8 @@ Tested during real-time **Screen Sync (Ambilight)** at 1080p 60Hz:
 | **Zero External Servers / Docker** | ✅ | ❌ | ❌ | ✅ | ✅ |
 | **100% Free & Open Source** | ✅ *(MIT)* | ✅ | ✅ | ✅ | ❌ *(Freemium / Paid)* |
 
-## 🚀 Quick Start / Installation
 
-### 📋 Requirements
+## 📋 Requirements
 * **OS:** Windows 10 / 11
 * **Hardware:** Built-in **Bluetooth** or a USB Bluetooth adapter
 * **Software:** [Python 3.10+](https://python.org) *(⚠️ Make sure to check **"Add Python to PATH"** during installation)*
