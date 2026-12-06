@@ -35,6 +35,6 @@ Tested during real-time **Screen Sync (Ambilight)** at 1080p 60Hz:
 * **Hardware:** Built-in **Bluetooth** or a USB Bluetooth adapter
 * **Software:** [Python 3.10+](https://python.org) *(⚠️ Make sure to check **"Add Python to PATH"** during installation)*
 
-### 📸 Скриншоты (Screenshots)
+### 📸 Screenshots
 <img width="830" height="593" alt="изображение" src="https://github.com/user-attachments/assets/93b2bc77-696e-4424-873a-58c75d84d29e" />
 <img width="74" height="82" alt="изображение" src="https://github.com/user-attachments/assets/2a610ac6-06e9-4707-872c-a348036b850d" />
