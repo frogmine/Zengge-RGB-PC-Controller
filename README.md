@@ -22,10 +22,10 @@ Tested during real-time **Screen Sync (Ambilight)** at 1080p 60Hz:
 | **Direct Zengge / LEDnetWF BLE** | ✅ | ✅ | ❌ *(Bridge required)* | ❌ | ❌ |
 | **Real-Time Screen Sync (Ambilight)** | ✅ *(Windows WGC)* | ❌ | ✅ | ✅ | ✅ |
 | **Native Windows System Tray** | ✅ | ❌ *(Web UI only)* | ❌ *(Web UI only)* | ✅ | ✅ |
-| **Global Power Hotkey (`=`)** | ✅ | ❌ | ❌ | ⚠️ *(Limited)* | ✅ |
+| **Auto Fullscreen Game / Window Detection** | ✅ *(WGC + MSS fallback)* | ❌ | ⚠️ *(Manual setup)* | ✅ | ✅ |
 | **Built-in Dynamic Effects** *(Rainbow, Police, Candle)* | ✅ | ⚠️ *(Basic)* | ✅ | ⚠️ *(Basic)* | ✅ |
 | **Auto-Reconnect on Sleep / Disconnect** | ✅ | ✅ | ⚠️ *(Depends on bridge)* | ⚠️ | ✅ |
-| **1-Click Windows Autostart** | ⏳🛠️ *(In Progress)* | ❌ *(Requires Server/VM)* | ⚠️ *(Service)* | ✅ | ✅ |
+| **1-Click Windows Autostart** | ✅ | ❌ *(Requires Server/VM)* | ⚠️ *(Service)* | ✅ | ✅ |
 | **Zero External Servers / Docker** | ✅ | ❌ | ❌ | ✅ | ✅ |
 | **100% Free & Open Source** | ✅ *(MIT)* | ✅ | ✅ | ✅ | ❌ *(Freemium / Paid)* |
 
