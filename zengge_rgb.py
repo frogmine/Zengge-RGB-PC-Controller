@@ -14,7 +14,8 @@ if missing:
     print(f"Установка библиотек (Installing dependencies): {', '.join(missing)}...")
     subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
     print("Готово! Запуск пульта (Done! Starting console)...\n")
-import os, sys, json, time, math, ctypes, asyncio, threading
+
+import os, json, time, math, ctypes, asyncio, threading, winreg
 from datetime import datetime
 from collections import deque
 import numpy as np
@@ -41,6 +42,8 @@ except ImportError:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 LOG_FILE = os.path.join(BASE_DIR, "rgb_log.txt")
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_APP_NAME = "ZenggeRGBRemote"
 
 SUPPORTED_PREFIXES = ("lednet", "zengge", "triones", "elk-bledom", "magic")
 
@@ -72,6 +75,8 @@ latest_wgc_rgb = None
 wgc_lock = threading.Lock()
 tray_icon = None
 _ctrl_handler_ref = None
+console_open = True
+console_wake_event = threading.Event()
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -81,14 +86,21 @@ class RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
+last_state = {"mode": None, "cname": "", "c1": None, "c2": None}
+was_minimized = False
+
+
 def load_config():
-    global device_name, device_address
+    global device_name, device_address, brightness, last_state, was_minimized
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 device_name = data.get("device_name", "")
                 device_address = data.get("device_address", "")
+                brightness = float(data.get("brightness", 1.0))
+                last_state = data.get("last_state", {"mode": None, "cname": "", "c1": None, "c2": None})
+                was_minimized = bool(data.get("was_minimized", False))
         except Exception:
             pass
 
@@ -96,11 +108,49 @@ def load_config():
 def save_config():
     try:
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"device_name": device_name, "device_address": device_address}, f, indent=2)
+            json.dump(
+                {
+                    "device_name": device_name,
+                    "device_address": device_address,
+                    "brightness": brightness,
+                    "last_state": last_state,
+                    "was_minimized": was_minimized,
+                },
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
     except Exception:
         pass
 
 
+def is_autostart_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, AUTOSTART_APP_NAME)
+            return True
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def toggle_autostart():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if is_autostart_enabled():
+                winreg.DeleteValue(key, AUTOSTART_APP_NAME)
+                add_log("Автозапуск отключен (Autostart disabled).")
+            else:
+                python_exe = sys.executable.replace("python.exe", "pythonw.exe")
+                if not os.path.exists(python_exe):
+                    python_exe = sys.executable
+                script_path = os.path.abspath(__file__)
+                cmd = f'"{python_exe}" "{script_path}" --minimized'
+                winreg.SetValueEx(key, AUTOSTART_APP_NAME, 0, winreg.REG_SZ, cmd)
+                add_log("Автозапуск включен (Autostart enabled).")
+    except Exception as e:
+        add_log(f"Ошибка автозапуска (Autostart error): {e}")
 def get_fullscreen_window_title():
     try:
         hwnd = user32.GetForegroundWindow()
@@ -129,32 +179,84 @@ def set_low_priority():
         pass
 
 
-def hide_console():
-    hwnd = kernel32.GetConsoleWindow()
-    if hwnd:
-        user32.ShowWindow(hwnd, 0)
+def close_console_window():
+    global console_open, was_minimized
+    was_minimized = True
+    save_config()
+
+    if not HAS_TRAY:
+        return
+    if console_open:
+        console_open = False
+        console_wake_event.clear()
+        try:
+            if sys.stdout:
+                sys.stdout.flush()
+            if sys.stderr:
+                sys.stderr.flush()
+        except Exception:
+            pass
+        hwnd = kernel32.GetConsoleWindow()
+        fg = user32.GetForegroundWindow()
+        kernel32.FreeConsole()
+        if hwnd:
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        if fg and fg != hwnd:
+            user32.PostMessageW(fg, 0x0010, 0, 0)
 
 
-def show_console():
-    hwnd = kernel32.GetConsoleWindow()
-    if hwnd:
-        user32.ShowWindow(hwnd, 5)
-        user32.SetForegroundWindow(hwnd)
+def open_console_window():
+    global console_open, was_minimized
+    was_minimized = False
+    save_config()
+    if console_open:
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 5)
+            user32.SetForegroundWindow(hwnd)
+        return
+
+    if kernel32.AllocConsole():
+        kernel32.SetConsoleCP(65001)
+        kernel32.SetConsoleOutputCP(65001)
+        sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        os.system("title Zengge RGB Remote")
+        console_open = True
+        register_console_ctrl_handler()
+        console_wake_event.set()
+
+
 def make_tray_image():
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.ellipse((4, 4, 60, 60), fill=(15, 15, 25, 255), outline=(0, 220, 255, 255), width=4)
-    d.ellipse((18, 18, 46, 46), fill=(255, 40, 140, 255))
+    d.ellipse((1, 1, 14, 14), fill=(20, 20, 35, 255), outline=(0, 210, 255, 255), width=2)
+    d.ellipse((5, 5, 10, 10), fill=(255, 45, 145, 255))
     return img
 
 
+def register_console_ctrl_handler():
+    global _ctrl_handler_ref
+    HandlerRoutine = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_ulong)
+
+    def _console_ctrl_handler(ctrl_type):
+        if ctrl_type == 2:
+            close_console_window()
+            return True
+        return False
+
+    _ctrl_handler_ref = HandlerRoutine(_console_ctrl_handler)
+    kernel32.SetConsoleCtrlHandler(_ctrl_handler_ref, True)
+
+
 def setup_tray_and_close_hook():
-    global tray_icon, _ctrl_handler_ref
+    global tray_icon
     if not HAS_TRAY:
         return
 
     def on_show(icon, item):
-        show_console()
+        open_console_window()
 
     def on_exit(icon, item):
         stop_fx()
@@ -167,17 +269,7 @@ def setup_tray_and_close_hook():
     )
     tray_icon = pystray.Icon("zengge_rgb", make_tray_image(), "Zengge RGB Remote", menu_tray)
     threading.Thread(target=tray_icon.run, daemon=True).start()
-
-    HandlerRoutine = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_ulong)
-
-    def _console_ctrl_handler(ctrl_type):
-        if ctrl_type == 2:
-            hide_console()
-            return True
-        return False
-
-    _ctrl_handler_ref = HandlerRoutine(_console_ctrl_handler)
-    kernel32.SetConsoleCtrlHandler(_ctrl_handler_ref, True)
+    register_console_ctrl_handler()
 
 
 def add_log(msg):
@@ -192,13 +284,16 @@ def add_log(msg):
 
 
 def show_logs():
-    while True:
+    while console_open:
         os.system("cls")
         print("=== ЛОГИ ПУЛЬТА ZENGGE (LOGS) ===")
         with log_lock:
             for e in (list(logs)[-25:] or ["  Записей пока нет (No logs yet)."]):
                 print(" ", e)
-        cmd = input("\n[R] Обновить (Refresh)  [C] Очистить (Clear)  [Enter] Назад (Back): ").strip().lower()
+        try:
+            cmd = input("\n[R] Обновить (Refresh)  [C] Очистить (Clear)  [Enter] Назад (Back): ").strip().lower()
+        except EOFError:
+            break
         if cmd == "r":
             continue
         if cmd == "c":
@@ -208,8 +303,6 @@ def show_logs():
             add_log("Логи очищены (Logs cleared).")
         else:
             break
-
-
 async def scan_and_select_device():
     global device_name, device_address
     os.system("cls")
@@ -231,14 +324,20 @@ async def scan_and_select_device():
     found = zengge_list + other_list
     if not found:
         print("Устройства не найдены (No BLE devices found).")
-        input("\nНажмите Enter (Press Enter)...")
+        try:
+            input("\nНажмите Enter (Press Enter)...")
+        except EOFError:
+            pass
         return
 
     for idx, d in enumerate(found, 1):
         tag = "[Zengge/LEDnet]" if d in zengge_list else "[Other BLE]"
         print(f"  [{idx}] {d.name}  ({d.address})  {tag}")
 
-    choice = input("\nВыберите номер (Select number) [Enter - отмена / cancel]: ").strip()
+    try:
+        choice = input("\nВыберите номер (Select number) [Enter - отмена / cancel]: ").strip()
+    except EOFError:
+        return
     if choice.isdigit() and 1 <= int(choice) <= len(found):
         selected = found[int(choice) - 1]
         device_name = selected.name
@@ -282,7 +381,10 @@ def pick_color(title="Выберите цвет цифрой (Select color):", a
             continue
         print(f"  [{k}] {v[0]}")
     print("  [9] Свой цвет (Custom RGB: R G B)")
-    c = input("\nНомер (Number): ").strip()
+    try:
+        c = input("\nНомер (Number): ").strip()
+    except EOFError:
+        return None
     if c in PRESETS and (c != "0" or allow_off):
         return PRESETS[c][0], PRESETS[c][1:]
     if c == "9":
@@ -304,6 +406,8 @@ def build_packets(r, g, b):
     p2 = bytearray([0x31, r, g, b, 0x00, 0x00, 0xF0, 0x0F])
     p2.append(sum(p2) & 0xFF)
     return p1, p2
+
+
 def hsv(h):
     i = math.floor(h * 6)
     f = h * 6 - i
@@ -332,8 +436,6 @@ def calc_fast_bgra_arr(arr_bgra):
     if peak > 0:
         avg = np.clip(avg * (255.0 / peak), 0, 255)
     return int(avg[0]), int(avg[1]), int(avg[2])
-
-
 def run_wgc_session(win_title, stop_ev):
     cap = (
         WindowsCapture(cursor_capture=False, draw_border=False, window_name=win_title)
@@ -498,6 +600,9 @@ def start_fx(mode, title, desc, c1=(255, 0, 0), c2=None):
     last_static_rgb = None
     status_mode = title if mode == "screen" else f"Анимация (Effect): {title}"
     status_color = desc
+    last_state.update({"mode": mode, "cname": title, "c1": list(c1) if c1 else None, "c2": list(c2) if c2 else None})
+    save_config()
+
     add_log(f"Старт (Start): {title} ({desc})")
     fx_thread = threading.Thread(target=lambda: asyncio.run(fx_worker(mode, c1, c2)), daemon=True)
     fx_thread.start()
@@ -508,6 +613,9 @@ async def send_static(cname, r, g, b):
     stop_fx()
     last_static_rgb, last_static_name = (r, g, b), cname
     status_mode, status_color = "Статичный цвет (Static Color)", cname
+    last_state.update({"mode": "static", "cname": cname, "c1": [r, g, b], "c2": None})
+    save_config()
+
     dev = await find_target_device()
     if not dev:
         add_log("ОШИБКА: Контроллер не найден (Controller not found).")
@@ -526,22 +634,51 @@ async def send_static(cname, r, g, b):
 
 
 def menu():
-    global brightness
+    global brightness, console_open
     load_config()
     set_low_priority()
     setup_tray_and_close_hook()
     add_log("Пульт запущен (Console started).")
+    m_type = last_state.get("mode")
+    c1 = tuple(last_state["c1"]) if last_state.get("c1") else None
+    c2 = tuple(last_state["c2"]) if last_state.get("c2") else None
+    cname = last_state.get("cname", "")
+
+    if m_type == "static" and c1:
+        threading.Thread(target=lambda: asyncio.run(send_static(cname, *c1)), daemon=True).start()
+    elif m_type == "screen":
+        start_fx("screen", "Экран 10x10 (Screen Sync)", "Захват (Capturing)...")
+    elif m_type == "rainbow":
+        start_fx("rainbow", cname or "Радуга (Rainbow)", cname if c2 else "Все цвета (All colors)", c1 or (255, 0, 0), c2)
+    elif m_type in ("breath", "strobe") and c1:
+        start_fx(m_type, cname, cname, c1)
+
+    if was_minimized and HAS_TRAY and console_open and "--minimized" not in sys.argv:
+        threading.Timer(15.0, lambda: close_console_window() if console_open else None).start()
+
+    if "--minimized" in sys.argv and HAS_TRAY:
+        if not kernel32.GetConsoleWindow():
+            console_open = False
+        else:
+            close_console_window()
+
     while True:
+        if not console_open:
+            console_wake_event.wait(timeout=0.5)
+            continue
+
         try:
             os.system("cls")
             dev_label = f"{device_name} [{device_address}]" if device_name else "Автопоиск (Auto-detect Zengge/LEDnet)"
+            autostart_label = "Вкл (On)" if is_autostart_enabled() else "Выкл (Off)"
             print("==========================================================")
             print("   ПУЛЬТ ПОДСВЕТКИ ZENGGE BLE (ZENGGE LED PC CONTROLLER)  ")
             print("==========================================================")
-            print(f"  Контроллер (Device) : {dev_label}")
-            print(f"  Режим (Mode)        : {status_mode}")
-            print(f"  Цвет (Color)        : {status_color}")
-            print(f"  Яркость (Brightness): {int(brightness * 100)}%")
+            print(f"  Контроллер (Device)  : {dev_label}")
+            print(f"  Режим (Mode)         : {status_mode}")
+            print(f"  Цвет (Color)         : {status_color}")
+            print(f"  Яркость (Brightness) : {int(brightness * 100)}%")
+            print(f"  Автозапуск (Autostart): {autostart_label}")
             print("----------------------------------------------------------")
             print("  [1] Статичный цвет (Static Color)")
             print("  [2] Радуга / Перелив 2 цветов (Rainbow / 2-Color Fade)")
@@ -550,6 +687,7 @@ def menu():
             print("  [5] Экран 10x10 (Screen Sync / Ambilight)")
             print("  [B] Изменить яркость 10-100% (Set Brightness)")
             print("  [D] Найти / сменить контроллер (Scan & Select Device)")
+            print("  [A] Автозапуск с Windows вкл/выкл (Toggle Autostart)")
             print("  [0] Выключить ленту (Turn Off)")
             print("  [S] Остановить анимацию / экран (Stop Effect)")
             print("  [H] Свернуть в трей (Minimize to Tray)")
@@ -558,42 +696,63 @@ def menu():
             m = input("\nВыбор (Choice): ").strip().lower()
             if m == "q":
                 stop_fx()
-                if tray_icon: tray_icon.stop()
+                if tray_icon:
+                    tray_icon.stop()
                 break
             if m == "d":
                 stop_fx()
                 asyncio.run(scan_and_select_device())
                 continue
-            if m == "h": hide_console(); continue
-            if m == "s": stop_fx(); continue
-            if m == "l": show_logs(); continue
+            if m == "a":
+                toggle_autostart()
+                continue
+            if m == "h":
+                close_console_window()
+                continue
+            if m == "s":
+                stop_fx()
+                continue
+            if m == "l":
+                show_logs()
+                continue
             if m == "b":
                 try:
                     val = int(input("\nЯркость 10-100% (Brightness 10-100): ").strip())
                     brightness = max(0.1, min(1.0, val / 100.0))
-                    if last_static_rgb: asyncio.run(send_static(last_static_name, *last_static_rgb))
-                except Exception: pass
+                    if last_static_rgb:
+                        asyncio.run(send_static(last_static_name, *last_static_rgb))
+                except Exception:
+                    pass
                 continue
-            if m == "0": asyncio.run(send_static("Выключено (Off)", 0, 0, 0)); continue
+            if m == "0":
+                asyncio.run(send_static("Выключено (Off)", 0, 0, 0))
+                continue
             if m == "1":
                 res = pick_color()
-                if res: asyncio.run(send_static(res[0], *res[1]))
+                if res:
+                    asyncio.run(send_static(res[0], *res[1]))
             elif m == "2":
                 sub = input("\n[1] 7-цветная радуга (7-Color Rainbow)  [2] Перелив 2 цветов (2-Color Fade): ").strip()
                 if sub == "2":
                     r1 = pick_color("Первый цвет (First color):", False)
                     r2 = pick_color("Второй цвет (Second color):", False)
-                    if r1 and r2: start_fx("rainbow", "Перелив 2 цветов (2-Color Fade)", f"{r1[0]} <-> {r2[0]}", r1[1], r2[1])
-                else: start_fx("rainbow", "7-цветная радуга (7-Color Rainbow)", "Все цвета (All colors)")
+                    if r1 and r2:
+                        start_fx("rainbow", "Перелив 2 цветов (2-Color Fade)", f"{r1[0]} <-> {r2[0]}", r1[1], r2[1])
+                else:
+                    start_fx("rainbow", "7-цветная радуга (7-Color Rainbow)", "Все цвета (All colors)")
             elif m in ("3", "4"):
                 res = pick_color("Цвет эффекта (Effect color):", False)
                 if res:
                     title = "Дыхание (Breathing)" if m == "3" else "Стробоскоп (Strobe)"
                     start_fx("breath" if m == "3" else "strobe", title, res[0], res[1])
-            elif m == "5": start_fx("screen", "Экран 10x10 (Screen Sync)", "Захват (Capturing)...")
+            elif m == "5":
+                start_fx("screen", "Экран 10x10 (Screen Sync)", "Захват (Capturing)...")
+        except EOFError:
+            time.sleep(0.1)
         except KeyboardInterrupt:
-            stop_fx(); time.sleep(0.3)
+            stop_fx()
+            time.sleep(0.3)
+
 
 if __name__ == "__main__":
     menu()
-
