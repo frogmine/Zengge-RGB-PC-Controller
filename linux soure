@@ -1,0 +1,928 @@
+import os, sys, ast, json, time, math, signal, shutil, asyncio, threading, subprocess, importlib.util
+from datetime import datetime
+from collections import deque
+
+def _self_check_and_backup():
+    script_path = os.path.abspath(__file__)
+    bak_path = script_path + ".bak"
+    try:
+        with open(script_path, "r", encoding="utf-8-sig") as f:
+            src = f.read()
+        ast.parse(src)
+        if not os.path.exists(bak_path) or os.path.getsize(bak_path) != os.path.getsize(script_path):
+            shutil.copy2(script_path, bak_path)
+    except SyntaxError as e:
+        print(f"[AUTO-REPAIR] Обнаружена ошибка синтаксиса (Syntax error detected): {e}")
+        if os.path.exists(bak_path):
+            shutil.copy2(bak_path, script_path)
+            print("[AUTO-REPAIR] Файл восстановлен из резервной копии (Restored from .bak). Перезапуск...")
+            os.execv(sys.executable, [sys.executable, script_path, *sys.argv[1:]])
+
+_self_check_and_backup()
+
+REQUIRED_PACKAGES = {
+    "bleak": "bleak",
+    "numpy": "numpy",
+    "mss": "mss",
+    "pystray": "pystray",
+    "PIL": "pillow",
+}
+
+missing = [pkg for mod, pkg in REQUIRED_PACKAGES.items() if importlib.util.find_spec(mod) is None]
+if missing:
+    print(f"Установка библиотек (Installing dependencies): {', '.join(missing)}...")
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--break-system-packages", *missing])
+    except Exception:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
+    print("Готово! Запуск пульта (Done! Starting console)...\n")
+
+import numpy as np
+from bleak import BleakScanner, BleakClient
+
+try:
+    import mss
+except ImportError:
+    mss = None
+
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+    HAS_TRAY = True
+except ImportError:
+    HAS_TRAY = False
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+LOG_FILE = os.path.join(BASE_DIR, "rgb_log.txt")
+AUTOSTART_DIR = os.path.expanduser("~/.config/autostart")
+AUTOSTART_DESKTOP = os.path.join(AUTOSTART_DIR, "zengge-rgb.desktop")
+
+SUPPORTED_PREFIXES = ("lednet", "zengge", "triones", "elk-bledom", "magic")
+
+PRESETS = {
+    "1": ("Белый (White)", 255, 255, 255),
+    "2": ("Теплый (Warm White)", 255, 160, 60),
+    "3": ("Красный (Red)", 255, 0, 0),
+    "4": ("Зеленый (Green)", 0, 255, 0),
+    "5": ("Синий (Blue)", 0, 0, 255),
+    "6": ("Фиолетовый (Purple)", 180, 0, 255),
+    "7": ("Голубой (Cyan)", 0, 200, 255),
+    "8": ("Розовый (Pink)", 255, 20, 147),
+    "0": ("Выключить (Turn Off)", 0, 0, 0),
+}
+
+device_name = ""
+device_address = ""
+fx_thread = None
+fx_stop = threading.Event()
+status_mode = "Ожидание (Idle)"
+status_color = "—"
+brightness = 1.0
+live_rgb = (0, 0, 0)
+live_rgb2 = None
+last_static_rgb = None
+last_static_name = ""
+logs = deque(maxlen=100)
+log_lock = threading.Lock()
+
+tray_icon = None
+console_open = True
+console_wake_event = threading.Event()
+
+verbose_logs = True
+MAX_LOG_BYTES = 10 * 1024 * 1024
+last_state = {"mode": None, "cname": "", "c1": None, "c2": None}
+was_minimized = False
+auto_power_shutdown = True
+auto_power_sleep = True
+power_off_active = False
+active_ble_client = None
+active_ble_chars = []
+def clear_screen():
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
+
+
+def load_config():
+    global device_name, device_address, brightness, last_state, was_minimized, auto_power_shutdown, auto_power_sleep, verbose_logs
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                device_name = data.get("device_name", "")
+                device_address = data.get("device_address", "")
+                brightness = float(data.get("brightness", 1.0))
+                last_state = data.get("last_state", {"mode": None, "cname": "", "c1": None, "c2": None})
+                was_minimized = bool(data.get("was_minimized", False))
+                auto_power_shutdown = bool(data.get("auto_power_shutdown", True))
+                auto_power_sleep = bool(data.get("auto_power_sleep", True))
+                verbose_logs = bool(data.get("verbose_logs", True))
+        except Exception:
+            pass
+
+
+def save_config():
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "device_name": device_name,
+                    "device_address": device_address,
+                    "brightness": brightness,
+                    "last_state": last_state,
+                    "was_minimized": was_minimized,
+                    "auto_power_shutdown": auto_power_shutdown,
+                    "auto_power_sleep": auto_power_sleep,
+                    "verbose_logs": verbose_logs,
+                },
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
+    except Exception:
+        pass
+
+
+def is_autostart_enabled():
+    return os.path.exists(AUTOSTART_DESKTOP)
+
+
+def toggle_autostart():
+    try:
+        if is_autostart_enabled():
+            os.remove(AUTOSTART_DESKTOP)
+            add_log("Автозапуск отключен (Autostart disabled).")
+        else:
+            os.makedirs(AUTOSTART_DIR, exist_ok=True)
+            script_path = os.path.abspath(__file__)
+            desktop_content = (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=Zengge RGB Remote\n"
+                f"Exec={sys.executable} \"{script_path}\" --minimized\n"
+                f"Path={BASE_DIR}\n"
+                "Terminal=false\n"
+                "X-GNOME-Autostart-enabled=true\n"
+            )
+            with open(AUTOSTART_DESKTOP, "w", encoding="utf-8") as f:
+                f.write(desktop_content)
+            add_log("Автозапуск включен (Autostart enabled).")
+    except Exception as e:
+        add_log(f"Ошибка автозапуска (Autostart error): {e}")
+
+
+def set_low_priority():
+    try:
+        os.nice(10)
+    except Exception:
+        pass
+
+
+def close_console_window():
+    global console_open, was_minimized
+    was_minimized = True
+    save_config()
+    if not HAS_TRAY:
+        return
+    if console_open:
+        add_log("Команда: скрыть окно в трей (Minimize to tray)", debug=True)
+        console_open = False
+        console_wake_event.clear()
+        clear_screen()
+        print("Пульт свернут в системный трей (Zengge RGB Remote minimized to tray).")
+        print("Чтобы открыть обратно, нажмите на иконку в трее -> 'Открыть пульт' (или перезапустите скрипт).")
+
+
+def open_console_window():
+    global console_open, was_minimized
+    was_minimized = False
+    save_config()
+    if console_open:
+        return
+    add_log("Команда: открыть окно из трея (Restore from tray)", debug=True)
+    if sys.stdin and sys.stdin.isatty():
+        console_open = True
+        console_wake_event.set()
+    else:
+        script_path = os.path.abspath(__file__)
+        terminals = [
+            ["konsole", "-e", sys.executable, script_path],
+            ["kitty", sys.executable, script_path],
+            ["alacritty", "-e", sys.executable, script_path],
+            ["gnome-terminal", "--", sys.executable, script_path],
+            ["xfce4-terminal", "-x", sys.executable, script_path],
+            ["xterm", "-e", sys.executable, script_path],
+        ]
+        for cmd in terminals:
+            if shutil.which(cmd[0]):
+                stop_fx()
+                if tray_icon:
+                    tray_icon.stop()
+                subprocess.Popen(cmd, cwd=BASE_DIR)
+                os._exit(0)
+
+
+def make_tray_image():
+    img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((2, 2, 29, 29), fill=(20, 20, 35, 255), outline=(0, 210, 255, 255), width=3)
+    d.ellipse((10, 10, 21, 21), fill=(255, 45, 145, 255))
+    return img
+
+
+def register_linux_signals():
+    def _sig_handler(signum, frame):
+        if auto_power_shutdown:
+            handle_power_off_event("Shutdown/Выключение")
+        stop_fx()
+        if tray_icon:
+            try:
+                tray_icon.stop()
+            except Exception:
+                pass
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _sig_handler)
+    signal.signal(signal.SIGHUP, _sig_handler)
+async def _ble_send_power(turn_on):
+    target = device_address if device_address else await find_target_device()
+    if not target:
+        add_log("Авто-питание: контроллер не найден / Controller not found")
+        return
+    if turn_on:
+        p1 = bytearray([0x00, 0x01, 0x80, 0x00, 0x00, 0x04, 0x05, 0x0B, 0x71, 0x23, 0x0F, 0xA3])
+        p2 = bytearray([0x71, 0x23, 0x0F, 0xA3])
+    else:
+        p1 = bytearray([0x00, 0x01, 0x80, 0x00, 0x00, 0x04, 0x05, 0x0B, 0x71, 0x24, 0x0F, 0xA4])
+        p2 = bytearray([0x71, 0x24, 0x0F, 0xA4])
+        c1 = bytearray([0x00, 0x01, 0x80, 0x00, 0x00, 0x09, 0x0A, 0x0B, 0x31, 0, 0, 0, 0x00, 0x00, 0xF0, 0x0F])
+        c1.append(sum(c1[8:]) & 0xFF)
+        c2 = bytearray([0x31, 0, 0, 0, 0x00, 0x00, 0xF0, 0x0F])
+        c2.append(sum(c2) & 0xFF)
+    try:
+        if active_ble_client and getattr(active_ble_client, "is_connected", False):
+            for s in active_ble_client.services:
+                for ch in s.characteristics:
+                    if "write" in ch.properties or "write-without-response" in ch.properties:
+                        try:
+                            await active_ble_client.write_gatt_char(ch.uuid, p1, response=False)
+                            await active_ble_client.write_gatt_char(ch.uuid, p2, response=False)
+                            if not turn_on:
+                                await active_ble_client.write_gatt_char(ch.uuid, c1, response=False)
+                                await active_ble_client.write_gatt_char(ch.uuid, c2, response=False)
+                        except Exception:
+                            pass
+            return
+
+        async with BleakClient(target) as cl:
+            for s in cl.services:
+                for ch in s.characteristics:
+                    if "write" in ch.properties or "write-without-response" in ch.properties:
+                        try:
+                            await cl.write_gatt_char(ch.uuid, p1, response=False)
+                            await cl.write_gatt_char(ch.uuid, p2, response=False)
+                            add_log(f"BLE Power ({'ON' if turn_on else 'OFF'}) -> UUID {ch.uuid}: {p1.hex()} | {p2.hex()}", debug=True)
+                            if not turn_on:
+                                await cl.write_gatt_char(ch.uuid, c1, response=False)
+                                await cl.write_gatt_char(ch.uuid, c2, response=False)
+                                add_log(f"BLE Blackout -> UUID {ch.uuid}: {c1.hex()} | {c2.hex()}", debug=True)
+                        except Exception as ex:
+                            add_log(f"Ошибка записи в UUID {ch.uuid}: {ex}", debug=True)
+    except Exception as e:
+        add_log(f"Ошибка BLE авто-питания: {e}")
+
+
+def restore_last_state():
+    try:
+        asyncio.run(_ble_send_power(True))
+    except Exception:
+        pass
+    m_type = last_state.get("mode")
+    c1 = tuple(last_state["c1"]) if last_state.get("c1") else None
+    c2 = tuple(last_state["c2"]) if last_state.get("c2") else None
+    cname = last_state.get("cname", "")
+    if m_type == "static" and c1 and c1 != (0, 0, 0):
+        threading.Thread(target=lambda: asyncio.run(send_static(cname, *c1)), daemon=True).start()
+    elif m_type == "screen":
+        start_fx("screen", "Экран 10x10 (Screen Sync)", "Захват (Capturing)...")
+    elif m_type == "rainbow":
+        start_fx("rainbow", cname or "Радуга (Rainbow)", cname if c2 else "Все цвета (All colors)", c1 or (255, 0, 0), c2)
+    elif m_type in ("breath", "strobe") and c1:
+        start_fx(m_type, cname, cname, c1)
+
+
+def handle_power_off_event(reason):
+    global power_off_active, status_mode, status_color
+    if power_off_active:
+        return
+    power_off_active = True
+    add_log(f"Авто-отключение подсветки ({reason}) / Auto power-off ({reason})")
+    stop_fx()
+    status_mode = f"Авто-выкл ({reason}) / Auto-Off"
+    status_color = "Выключено (Off)"
+    try:
+        asyncio.run(_ble_send_power(False))
+    except Exception:
+        pass
+
+
+def handle_power_resume_event():
+    global power_off_active
+    if not power_off_active:
+        return
+    power_off_active = False
+    add_log("Авто-включение подсветки / Auto power-on")
+    time.sleep(3.5)
+    if not power_off_active:
+        restore_last_state()
+
+
+def start_power_monitor():
+    if not shutil.which("dbus-monitor"):
+        return
+
+    def _dbus_loop():
+        try:
+            proc = subprocess.Popen(
+                ["dbus-monitor", "--system", "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            for line in proc.stdout:
+                if "boolean true" in line and auto_power_sleep:
+                    threading.Thread(target=handle_power_off_event, args=("Sleep/Сон",), daemon=True).start()
+                elif "boolean false" in line and auto_power_sleep:
+                    threading.Thread(target=handle_power_resume_event, daemon=True).start()
+        except Exception:
+            pass
+
+    threading.Thread(target=_dbus_loop, daemon=True).start()
+
+
+def configure_auto_power():
+    global auto_power_shutdown, auto_power_sleep
+    while console_open:
+        clear_screen()
+        s_off = "Вкл (On)" if auto_power_shutdown else "Выкл (Off)"
+        s_slp = "Вкл (On)" if auto_power_sleep else "Выкл (Off)"
+        print("==========================================================")
+        print("   АВТО ВКЛЮЧЕНИЕ/ОТКЛЮЧЕНИЕ (AUTO POWER ON/OFF SETTINGS) ")
+        print("==========================================================")
+        print(f"  [1] Выключение / перезагрузка ПК (PC Shutdown/Reboot) : {s_off}")
+        print(f"  [2] Режим сна / гибернация (Sleep / Hibernate)        : {s_slp}")
+        print("  [3] Включить оба режима (Enable Both)")
+        print("  [4] Отключить оба режима (Disable Both)")
+        print("  [Enter] Назад в меню (Back to Menu)")
+        try:
+            ch = input("\nВыбор (Choice): ").strip()
+        except EOFError:
+            break
+        if ch == "1":
+            auto_power_shutdown = not auto_power_shutdown
+            save_config()
+            add_log(f"Авто-выкл при выключении ПК: {auto_power_shutdown}")
+        elif ch == "2":
+            auto_power_sleep = not auto_power_sleep
+            save_config()
+            add_log(f"Авто-выкл во время сна ПК: {auto_power_sleep}")
+        elif ch == "3":
+            auto_power_shutdown = True
+            auto_power_sleep = True
+            save_config()
+            add_log("Авто включение/отключение: включено для ПК и сна.")
+        elif ch == "4":
+            auto_power_shutdown = False
+            auto_power_sleep = False
+            save_config()
+            add_log("Авто включение/отключение: отключено.")
+        else:
+            break
+def setup_tray_and_close_hook():
+    global tray_icon
+    register_linux_signals()
+    if not HAS_TRAY:
+        return
+
+    def on_show(icon, item):
+        open_console_window()
+
+    def on_exit(icon, item):
+        stop_fx()
+        icon.stop()
+        os._exit(0)
+
+    menu_tray = pystray.Menu(
+        pystray.MenuItem("Открыть пульт (Open Console)", on_show, default=True),
+        pystray.MenuItem("Выход (Exit)", on_exit),
+    )
+    tray_icon = pystray.Icon("zengge_rgb", make_tray_image(), "Zengge RGB Remote", menu_tray)
+    threading.Thread(target=tray_icon.run, daemon=True).start()
+
+
+def add_log(msg, debug=False):
+    if debug and not verbose_logs:
+        return
+    prefix = "[CMD] " if debug else ""
+    line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}] {prefix}{msg}"
+    with log_lock:
+        logs.append(line)
+        try:
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) >= MAX_LOG_BYTES:
+                with open(LOG_FILE, "w", encoding="utf-8") as f:
+                    f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Авто-очистка лога (достигнут лимит 10 МБ) / Log auto-cleared (10 MB limit reached)\n")
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
+def show_logs():
+    global verbose_logs
+    while console_open:
+        clear_screen()
+        size_mb = (os.path.getsize(LOG_FILE) / (1024 * 1024)) if os.path.exists(LOG_FILE) else 0.0
+        v_state = "Вкл (On)" if verbose_logs else "Выкл (Off)"
+        print(f"=== ЛОГИ ПУЛЬТА ZENGGE (LOGS) | Файл: {size_mb:.2f} / 10.00 МБ | Расширенные: {v_state} ===")
+        with log_lock:
+            for e in (list(logs)[-25:] or ["  Записей пока нет (No logs yet)."]):
+                print(" ", e)
+        try:
+            cmd = input("\n[R] Обновить  [E] Расширенные логи вкл/выкл  [C] Очистить  [Enter] Назад: ").strip().lower()
+        except EOFError:
+            break
+        if cmd == "r":
+            continue
+        if cmd == "e":
+            verbose_logs = not verbose_logs
+            save_config()
+            add_log(f"Расширенные логи (Verbose logs): {'Вкл' if verbose_logs else 'Выкл'}")
+            continue
+        if cmd == "c":
+            with log_lock:
+                logs.clear()
+                open(LOG_FILE, "w", encoding="utf-8").close()
+            add_log("Логи очищены вручную (Logs cleared manually).")
+        else:
+            break
+
+
+async def scan_and_select_device():
+    global device_name, device_address
+    clear_screen()
+    print("=== ПОИСК КОНТРОЛЛЕРОВ ZENGGE (SCANNING BLE DEVICES) ===")
+    print("Сканирование 5 секунд... (Scanning for 5 seconds...)\n")
+    try:
+        devices = await BleakScanner.discover(timeout=5.0)
+    except Exception as e:
+        print(f"Ошибка Bluetooth (проверьте, включен ли bluetooth.service): {e}")
+        input("\nНажмите Enter (Press Enter)...")
+        return
+
+    zengge_list = []
+    other_list = []
+    for d in devices:
+        name = (d.name or "").strip()
+        if not name:
+            continue
+        if name.lower().startswith(SUPPORTED_PREFIXES):
+            zengge_list.append(d)
+        else:
+            other_list.append(d)
+
+    found = zengge_list + other_list
+    if not found:
+        print("Устройства не найдены (No BLE devices found).")
+        try:
+            input("\nНажмите Enter (Press Enter)...")
+        except EOFError:
+            pass
+        return
+
+    for idx, d in enumerate(found, 1):
+        tag = "[Zengge/LEDnet]" if d in zengge_list else "[Other BLE]"
+        print(f"  [{idx}] {d.name}  ({d.address})  {tag}")
+
+    try:
+        choice = input("\nВыберите номер (Select number) [Enter - отмена / cancel]: ").strip()
+    except EOFError:
+        return
+    if choice.isdigit() and 1 <= int(choice) <= len(found):
+        selected = found[int(choice) - 1]
+        device_name = selected.name
+        device_address = selected.address
+        save_config()
+        add_log(f"Выбран контроллер (Selected): {device_name} [{device_address}]")
+
+
+async def find_target_device():
+    if device_address:
+        dev = await BleakScanner.find_device_by_address(device_address, timeout=5.0)
+        if dev:
+            return dev
+    if device_name:
+        dev = await BleakScanner.find_device_by_name(device_name, timeout=5.0)
+        if dev:
+            return dev
+    devices = await BleakScanner.discover(timeout=5.0)
+    for d in devices:
+        if (d.name or "").lower().startswith(SUPPORTED_PREFIXES):
+            return d
+    return None
+
+
+def stop_fx():
+    global fx_thread, status_mode
+    if fx_thread and fx_thread.is_alive():
+        fx_stop.set()
+        fx_thread.join(timeout=2.0)
+        add_log("Фоновый режим остановлен (Background mode stopped).")
+    fx_stop.clear()
+    fx_thread = None
+    if "Анимация" in status_mode or "Экран" in status_mode:
+        status_mode = "Остановлено (Stopped)"
+
+
+def pick_color(title="Выберите цвет цифрой (Select color):", allow_off=True):
+    print(f"\n{title}")
+    for k, v in PRESETS.items():
+        if k == "0" and not allow_off:
+            continue
+        print(f"  [{k}] {v[0]}")
+    print("  [9] Свой цвет (Custom RGB: R G B)")
+    try:
+        c = input("\nНомер (Number): ").strip()
+    except EOFError:
+        return None
+    if c in PRESETS and (c != "0" or allow_off):
+        return PRESETS[c][0], PRESETS[c][1:]
+    if c == "9":
+        try:
+            r, g, b = map(int, input("R G B (0-255): ").split())
+            rgb = (max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
+            return f"Custom RGB {rgb}", rgb
+        except Exception:
+            return "Белый (White)", (255, 255, 255)
+    return None
+
+
+def build_packets(r, g, b):
+    r = max(0, min(255, int(r * brightness)))
+    g = max(0, min(255, int(g * brightness)))
+    b = max(0, min(255, int(b * brightness)))
+    p1 = bytearray([0x00, 0x01, 0x80, 0x00, 0x00, 0x09, 0x0A, 0x0B, 0x31, r, g, b, 0xFF, 0x00, 0xF0, 0x0F])
+    p1.append(sum(p1[8:]) & 0xFF)
+    p2 = bytearray([0x31, r, g, b, 0xFF, 0x00, 0xF0, 0x0F])
+    p2.append(sum(p2) & 0xFF)
+    add_log(f"Сборка пакета RGB({r},{g},{b}) яркостью {int(brightness*100)}% -> P1:{p1.hex()} | P2:{p2.hex()}", debug=True)
+    return p1, p2
+def hsv(h):
+    i = math.floor(h * 6)
+    f = h * 6 - i
+    q, t = 1 - f, f
+    r, g, b = [(1, t, 0), (q, 1, 0), (0, 1, t), (0, q, 1), (t, 0, 1), (1, 0, q)][i % 6]
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+def calc_fast_bgra_arr(arr_bgra):
+    h, w, _ = arr_bgra.shape
+    step_y, step_x = max(1, h // 10), max(1, w // 10)
+    small = arr_bgra[::step_y, ::step_x, 2::-1].reshape(-1, 3).astype(np.float32)
+    mx = small.max(axis=1)
+    mask = mx >= 15.0
+    if not np.any(mask):
+        return 90, 90, 110
+    valid, mx = small[mask], mx[mask]
+    mn = valid.min(axis=1)
+    sat = (mx - mn) / 255.0
+    weights = 0.25 + (sat ** 1.5) * 3.5
+    w_sum = weights.sum()
+    if w_sum == 0:
+        return 90, 90, 110
+    avg = (valid * weights[:, None]).sum(axis=0) / w_sum
+    peak = avg.max()
+    if peak > 0:
+        avg = np.clip(avg * (255.0 / peak), 0, 255)
+    avg = np.power(avg / 255.0, 0.7) * 255.0
+    return int(avg[0]), int(avg[1]), int(avg[2])
+
+
+def capture_wayland_fallback():
+    tmp_png = "/tmp/zengge_cap.png"
+    try:
+        if shutil.which("grim"):
+            subprocess.run(["grim", "-s", "0.1", tmp_png], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif shutil.which("spectacle"):
+            subprocess.run(["spectacle", "-b", "-n", "-f", "-o", tmp_png], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            return None
+        from PIL import Image
+        with Image.open(tmp_png) as im:
+            im = im.convert("RGB").resize((16, 16))
+            bgra = np.zeros((16, 16, 4), dtype=np.uint8)
+            bgra[:, :, :3] = np.array(im)[:, :, ::-1]
+            return calc_fast_bgra_arr(bgra)
+    except Exception:
+        return None
+
+
+async def fx_worker(mode, c1, c2):
+    global status_color, active_ble_client, live_rgb, active_ble_chars
+    add_log(f"Поиск контроллера (Searching controller for {mode})...")
+    dev = await find_target_device()
+    if not dev:
+        add_log("ОШИБКА: Контроллер не найден (Controller not found).")
+        return
+
+        sct = None
+    use_wayland_fallback = False
+    if mode == "screen":
+        if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
+            use_wayland_fallback = True
+        elif mss:
+            try:
+                sct = mss.mss()
+            except Exception:
+                use_wayland_fallback = True
+        else:
+            use_wayland_fallback = True
+
+    try:
+        async with BleakClient(dev) as cl:
+            chars = [
+                c.uuid
+                for s in cl.services
+                for c in s.characteristics
+                if "write" in c.properties or "write-without-response" in c.properties
+            ]
+            active_ble_client = cl
+            active_ble_chars = list(chars)
+            add_log(f"Подключено (Connected): {dev.name} [{dev.address}]")
+            step, smooth_r, smooth_g, smooth_b, last_sent = 0, 120.0, 120.0, 120.0, None
+            while not fx_stop.is_set():
+                if mode == "screen":
+                    if not use_wayland_fallback and sct:
+                        try:
+                            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                            raw = sct.grab(mon)
+                            arr = np.frombuffer(raw.bgra, dtype=np.uint8).reshape(raw.height, raw.width, 4)
+                            tr, tg, tb = calc_fast_bgra_arr(arr)
+                        except Exception:
+                            use_wayland_fallback = True
+                            continue
+                    else:
+                        res = capture_wayland_fallback()
+                        if res is None:
+                            await asyncio.sleep(0.2)
+                            continue
+                        tr, tg, tb = res
+
+                    smooth_r += (tr - smooth_r) * 0.4
+                    smooth_g += (tg - smooth_g) * 0.4
+                    smooth_b += (tb - smooth_b) * 0.4
+                    r, g, b = int(smooth_r), int(smooth_g), int(smooth_b)
+                    live_rgb = (r, g, b)
+                    status_color = f"Live RGB({r}, {g}, {b})"
+                    delay = 0.085
+                elif mode == "rainbow":
+                    if c2:
+                        t = (math.sin(step * 0.1) + 1) / 2
+                        r = int(c1[0] * (1 - t) + c2[0] * t)
+                        g = int(c1[1] * (1 - t) + c2[1] * t)
+                        b = int(c1[2] * (1 - t) + c2[2] * t)
+                    else:
+                        r, g, b = hsv((step % 100) / 100.0)
+                    live_rgb = (r, g, b)
+                    delay = 0.15
+                elif mode == "breath":
+                    f = (math.sin(step * 0.15) + 1) / 2
+                    r, g, b = int(c1[0] * f), int(c1[1] * f), int(c1[2] * f)
+                    live_rgb = (r, g, b)
+                    delay = 0.12
+                else:
+                    r, g, b = c1 if step % 2 == 0 else (0, 0, 0)
+                    live_rgb = (r, g, b)
+                    delay = 0.25
+
+                if (r, g, b) != last_sent:
+                    p1, p2 = build_packets(r, g, b)
+                    for u in chars:
+                        try:
+                            await cl.write_gatt_char(u, p1, response=False)
+                            await cl.write_gatt_char(u, p2, response=False)
+                            if mode != "screen":
+                                add_log(f"BLE FX [{mode}] -> UUID {u}: RGB({r},{g},{b})", debug=True)
+                        except Exception as ex:
+                            add_log(f"Ошибка BLE FX в UUID {u}: {ex}", debug=True)
+                    last_sent = (r, g, b)
+                step += 1
+                await asyncio.sleep(delay)
+    except Exception as e:
+        add_log(f"Сбой BLE (BLE Error): {e}")
+    finally:
+        active_ble_client = None
+        active_ble_chars = []
+        if sct:
+            try:
+                sct.close()
+            except Exception:
+                pass
+
+
+def start_fx(mode, title, desc, c1=(255, 0, 0), c2=None):
+    global fx_thread, status_mode, status_color, last_static_rgb, live_rgb, live_rgb2
+    live_rgb = c1
+    live_rgb2 = c2
+    stop_fx()
+    last_static_rgb = None
+    status_mode = title if mode == "screen" else f"Анимация (Effect): {title}"
+    status_color = desc
+    last_state.update({"mode": mode, "cname": title, "c1": list(c1) if c1 else None, "c2": list(c2) if c2 else None})
+    save_config()
+
+    add_log(f"Старт (Start): {title} ({desc})")
+    fx_thread = threading.Thread(target=lambda: asyncio.run(fx_worker(mode, c1, c2)), daemon=True)
+    fx_thread.start()
+
+
+async def send_static(cname, r, g, b):
+    global status_mode, status_color, last_static_rgb, last_static_name, live_rgb, live_rgb2
+    live_rgb = (r, g, b)
+    live_rgb2 = None
+    stop_fx()
+    last_static_rgb, last_static_name = (r, g, b), cname
+    status_mode, status_color = "Статичный цвет (Static Color)", cname
+    last_state.update({"mode": "static", "cname": cname, "c1": [r, g, b], "c2": None})
+    save_config()
+
+    dev = await find_target_device()
+    if not dev:
+        add_log("ОШИБКА: Контроллер не найден (Controller not found).")
+        return
+    p1, p2 = build_packets(r, g, b)
+    async with BleakClient(dev) as cl:
+        for s in cl.services:
+            for c in s.characteristics:
+                if "write" in c.properties or "write-without-response" in c.properties:
+                    try:
+                        await cl.write_gatt_char(c.uuid, p1, response=False)
+                        await cl.write_gatt_char(c.uuid, p2, response=False)
+                        add_log(f"BLE Static -> UUID {c.uuid}: {p1.hex()} | {p2.hex()}", debug=True)
+                    except Exception as ex:
+                        add_log(f"Ошибка BLE Static в UUID {c.uuid}: {ex}", debug=True)
+    add_log(f"Цвет применён (Color applied): {cname}")
+
+def start_ui_preview_5hz():
+    import colorsys
+
+    def _ui_loop():
+        tick = 0
+        while True:
+            try:
+                if not console_open:
+                    time.sleep(0.25)
+                    continue
+                rf, gf, bf = colorsys.hsv_to_rgb((tick % 50) / 50.0, 1.0, 1.0)
+                hr, hg, hb = int(rf * 255), int(gf * 255), int(bf * 255)
+                r1, g1, b1 = int(live_rgb[0]), int(live_rgb[1]), int(live_rgb[2])
+                sq1 = f"\033[38;2;{r1};{g1};{b1}m██\033[0m"
+                if live_rgb2:
+                    r2, g2, b2 = int(live_rgb2[0]), int(live_rgb2[1]), int(live_rgb2[2])
+                    sq2 = f"\033[38;2;{r2};{g2};{b2}m██\033[0m"
+                    preview = f"{sq1} <-> {sq2}  {status_color}"
+                else:
+                    preview = f"{sq1}  {status_color}"
+
+                title_colored = f"\033[1;38;2;{hr};{hg};{hb}m   ПУЛЬТ ПОДСВЕТКИ ZENGGE BLE (ZENGGE LED PC CONTROLLER)  \033[0m"
+                sys.stdout.write(f"\0337\033[2;1H{title_colored}\033[6;26H{preview}\033[K\0338")
+                sys.stdout.flush()
+            except Exception:
+                pass
+            tick += 1
+            time.sleep(0.2)
+
+    threading.Thread(target=_ui_loop, daemon=True).start()
+
+
+def menu():
+    global brightness, console_open
+    start_ui_preview_5hz()
+    load_config()
+    set_low_priority()
+    setup_tray_and_close_hook()
+    start_power_monitor()
+    add_log("Пульт запущен (Console started).")
+    restore_last_state()
+
+    if "--minimized" in sys.argv and HAS_TRAY:
+        console_open = False
+        console_wake_event.clear()
+
+    while True:
+        if not console_open:
+            console_wake_event.wait(timeout=0.5)
+            continue
+
+        try:
+            clear_screen()
+            dev_label = f"{device_name} [{device_address}]" if device_name else "Автопоиск (Auto-detect Zengge/LEDnet)"
+            autostart_label = "Вкл (On)" if is_autostart_enabled() else "Выкл (Off)"
+            print("==========================================================")
+            print("   ПУЛЬТ ПОДСВЕТКИ ZENGGE BLE (ZENGGE LED PC CONTROLLER)  ")
+            print("==========================================================")
+            print(f"  Контроллер (Device)  : {dev_label}")
+            print(f"  Режим (Mode)         : {status_mode}")
+            print(f"  Цвет (Color)         : {status_color}")
+            print(f"  Яркость (Brightness) : {int(brightness * 100)}%")
+            pwr_parts = []
+            if auto_power_shutdown:
+                pwr_parts.append("ПК/PC")
+            if auto_power_sleep:
+                pwr_parts.append("Сон/Sleep")
+            pwr_label = " + ".join(pwr_parts) if pwr_parts else "Выкл (Off)"
+            print(f"  Автозапуск (Autostart): {autostart_label}")
+            print(f"  Авто вкл/выкл (Power) : {pwr_label}")
+            print("----------------------------------------------------------")
+            print("  [1] Статичный цвет (Static Color)")
+            print("  [2] Радуга / Перелив 2 цветов (Rainbow / 2-Color Fade)")
+            print("  [3] Дыхание (Breathing)")
+            print("  [4] Стробоскоп (Strobe)")
+            print("  [5] Экран 10x10 (Screen Sync / Ambilight)")
+            print("  [B] Изменить яркость 10-100% (Set Brightness)")
+            print("  [D] Найти / сменить контроллер (Scan & Select Device)")
+            print("  [A] Автозапуск с Linux вкл/выкл (Toggle Autostart)")
+            print("  [P] Авто включение/отключение (Auto Power On/Off)")
+            print("  [0] Выключить ленту (Turn Off)")
+            print("  [S] Остановить анимацию / экран (Stop Effect)")
+            print("  [H] Свернуть в трей (Minimize to Tray)")
+            print("  [L] Логи (View Logs)")
+            print("  [Q] Выход (Exit)")
+            m = input("\nВыбор (Choice): ").strip().lower()
+            if m == "q":
+                stop_fx()
+                if tray_icon:
+                    tray_icon.stop()
+                break
+            if m == "d":
+                stop_fx()
+                asyncio.run(scan_and_select_device())
+                continue
+            if m == "a":
+                toggle_autostart()
+                continue
+            if m == "p":
+                configure_auto_power()
+                continue
+            if m == "h":
+                close_console_window()
+                continue
+            if m == "s":
+                stop_fx()
+                continue
+            if m == "l":
+                show_logs()
+                continue
+            if m == "b":
+                try:
+                    val = int(input("\nЯркость 10-100% (Brightness 10-100): ").strip())
+                    brightness = max(0.1, min(1.0, val / 100.0))
+                    save_config()
+                    add_log(f"Команда: изменена яркость на {int(brightness * 100)}%", debug=True)
+                    if last_static_rgb:
+                        asyncio.run(send_static(last_static_name, *last_static_rgb))
+                except Exception:
+                    pass
+                continue
+            if m == "0":
+                asyncio.run(send_static("Выключено (Off)", 0, 0, 0))
+                continue
+            if m == "1":
+                res = pick_color()
+                if res:
+                    asyncio.run(send_static(res[0], *res[1]))
+            elif m == "2":
+                sub = input("\n[1] 7-цветная радуга (7-Color Rainbow)  [2] Перелив 2 цветов (2-Color Fade): ").strip()
+                if sub == "2":
+                    r1 = pick_color("Первый цвет (First color):", False)
+                    r2 = pick_color("Второй цвет (Second color):", False)
+                    if r1 and r2:
+                        start_fx("rainbow", "Перелив 2 цветов (2-Color Fade)", f"{r1[0]} <-> {r2[0]}", r1[1], r2[1])
+                else:
+                    start_fx("rainbow", "7-цветная радуга (7-Color Rainbow)", "Все цвета (All colors)")
+            elif m in ("3", "4"):
+                res = pick_color("Цвет эффекта (Effect color):", False)
+                if res:
+                    title = "Дыхание (Breathing)" if m == "3" else "Стробоскоп (Strobe)"
+                    start_fx("breath" if m == "3" else "strobe", title, res[0], res[1])
+            elif m == "5":
+                start_fx("screen", "Экран 10x10 (Screen Sync)", "Захват (Capturing)...")
+        except EOFError:
+            time.sleep(0.1)
+        except KeyboardInterrupt:
+            stop_fx()
+            time.sleep(0.3)
+
+
+if __name__ == "__main__":
+    menu()
